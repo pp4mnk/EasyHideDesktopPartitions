@@ -1,0 +1,282 @@
+#!/bin/sh
+# ==========================================================
+# EasyOS Drive Icon Hider
+# pp4mnk style / Puppy-EasyOS friendly
+# Hides drive icons by editing PuppyPin directly
+# and re-applies at startup for persistence.
+# ==========================================================
+
+APPNAME="EasyOS Drive Icon Hider"
+ROXCFG1="$HOME/.config/rox.sourceforge.net/ROX-Filer"
+ROXCFG2="$HOME/Choices/ROX-Filer"
+NODRIVE="$ROXCFG1/nodriveicons.txt"
+PUPPYPIN="$ROXCFG2/PuppyPin"
+PINBAK="$PUPPYPIN.bak.driveicons"
+STARTUP_SCRIPT="$HOME/Startup/drive-icon-hider-startup"
+HELPER="$HOME/.config/drive-icon-hider-apply"
+
+msg() {
+    if command -v yad >/dev/null 2>&1; then
+        yad --title="$APPNAME" --center --width=520 --text="$1" --button=OK
+    elif command -v Xdialog >/dev/null 2>&1; then
+        Xdialog --title "$APPNAME" --msgbox "$1" 14 72
+    else
+        printf '%b\n' "$1"
+    fi
+}
+
+err() {
+    if command -v yad >/dev/null 2>&1; then
+        yad --title="$APPNAME" --center --width=520 --image=dialog-error --text="$1" --button=OK
+    elif command -v Xdialog >/dev/null 2>&1; then
+        Xdialog --title "$APPNAME" --msgbox "$1" 14 72
+    else
+        printf 'ERROR: %b\n' "$1" >&2
+    fi
+}
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || { err "Run this script as root."; exit 1; }
+}
+
+ensure_dirs() {
+    mkdir -p "$ROXCFG1" "$ROXCFG2" "$HOME/Startup" || exit 1
+    [ -f "$NODRIVE" ] || : > "$NODRIVE"
+    [ -f "$PUPPYPIN" ] || { err "PuppyPin not found:\n$PUPPYPIN"; exit 1; }
+}
+
+list_devices() {
+    if command -v lsblk >/dev/null 2>&1; then
+        lsblk -rno NAME,TYPE 2>/dev/null | awk '$2=="disk" || $2=="part" {print $1 "|" $2}'
+        return
+    fi
+    for b in /sys/block/*; do
+        [ -e "$b" ] || continue
+        base="$(basename "$b")"
+        case "$base" in loop*|ram*) continue ;; esac
+        echo "$base|disk"
+        for p in "$b"/"$base"*; do
+            [ -e "$p" ] || continue
+            pb="$(basename "$p")"
+            [ "$pb" = "$base" ] && continue
+            echo "$pb|part"
+        done
+    done
+}
+
+is_hidden() {
+    grep -qxF "$1" "$NODRIVE" 2>/dev/null
+}
+
+reload_pinboard() {
+    sync
+    if command -v rox >/dev/null 2>&1; then
+        rox -p "$PUPPYPIN" >/dev/null 2>&1 &
+        sleep 1
+        return 0
+    fi
+    return 1
+}
+
+write_helper() {
+    mkdir -p "$(dirname "$HELPER")"
+    cat > "$HELPER" <<EOH
+#!/bin/sh
+NODRIVE="$NODRIVE"
+PUPPYPIN="$PUPPYPIN"
+[ -f "\$NODRIVE" ] || exit 0
+[ -f "\$PUPPYPIN" ] || exit 0
+[ -s "\$NODRIVE" ] || exit 0
+cp -f "\$PUPPYPIN" "\$PUPPYPIN.bak.driveicons.last" 2>/dev/null
+awk '
+BEGIN {
+  while ((getline line < nodrive) > 0) {
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line != "") hide[line]=1
+  }
+  close(nodrive)
+}
+{
+  skip=0
+  if (
+    match(\$0, /label="([^"]+)"/, a) && a[1] in hide
+  ) skip=1
+  if (
+    match(\$0, />\/mnt\/([^<]+)</, b) && b[1] in hide
+  ) skip=1
+  if (!skip) print
+}' nodrive="\$NODRIVE" "\$PUPPYPIN" > "\$PUPPYPIN.tmp" && mv -f "\$PUPPYPIN.tmp" "\$PUPPYPIN"
+command -v rox >/dev/null 2>&1 && rox -p "\$PUPPYPIN" >/dev/null 2>&1 &
+EOH
+    chmod 755 "$HELPER"
+}
+
+install_startup() {
+    write_helper
+    cat > "$STARTUP_SCRIPT" <<EOS
+#!/bin/sh
+sleep 3
+[ -x "$HELPER" ] && exec "$HELPER"
+EOS
+    chmod 755 "$STARTUP_SCRIPT"
+}
+
+remove_startup() {
+    rm -f "$STARTUP_SCRIPT" "$HELPER"
+}
+
+apply_hide_now() {
+    [ -f "$PUPPYPIN" ] || return 1
+    cp -f "$PUPPYPIN" "$PINBAK" 2>/dev/null
+    awk '
+    BEGIN {
+      while ((getline line < nodrive) > 0) {
+        gsub(/^[ \t]+|[ \t]+$/, "", line)
+        if (line != "") hide[line]=1
+      }
+      close(nodrive)
+    }
+    {
+      skip=0
+      if (match($0, /label="([^"]+)"/, a) && a[1] in hide) skip=1
+      if (match($0, />\/mnt\/([^<]+)</, b) && b[1] in hide) skip=1
+      if (!skip) print
+    }' nodrive="$NODRIVE" "$PUPPYPIN" > "$PUPPYPIN.tmp" || return 1
+    mv -f "$PUPPYPIN.tmp" "$PUPPYPIN" || return 1
+    reload_pinboard
+    install_startup
+    return 0
+}
+
+show_all_icons() {
+    : > "$NODRIVE"
+    remove_startup
+    msg "Hidden list cleared.\n\nNow regenerate the drive icons from Event Manager / Desktop Drive Icon Manager using Refresh / Realign, or reboot."
+}
+
+show_current_list() {
+    if [ ! -s "$NODRIVE" ]; then
+        msg "No hidden devices in nodriveicons.txt"
+        return
+    fi
+    msg "Hidden devices:\n\n$(cat "$NODRIVE")"
+}
+
+manual_edit() {
+    if command -v geany >/dev/null 2>&1; then
+        geany "$NODRIVE"
+    elif command -v defaulttexteditor >/dev/null 2>&1; then
+        defaulttexteditor "$NODRIVE"
+    else
+        err "No text editor found."
+        return 1
+    fi
+}
+
+about_box() {
+    msg "This EasyOS version does not patch frontend_funcs.\n\nIt works by:\n- storing hidden device names in nodriveicons.txt\n- removing matching /mnt/device icons from PuppyPin\n- re-applying the removal at startup for persistence\n\nThis is usually more robust on EasyOS than patching frontend_rox_funcs."
+}
+
+select_devices_yad() {
+    TMPSEL="/tmp/driveiconsel.$$"
+    : > "$TMPSEL"
+    set --
+    while IFS='|' read -r dev typ; do
+        [ -n "$dev" ] || continue
+        if is_hidden "$dev"; then state="TRUE"; else state="FALSE"; fi
+        label="$dev"
+        [ "$typ" = "disk" ] && label="$dev [disk]"
+        [ "$typ" = "part" ] && label="$dev [partition]"
+        set -- "$@" "$state" "$dev" "$label"
+    done <<EOF2
+$(list_devices)
+EOF2
+    yad --title="$APPNAME" --width=720 --height=520 --center \
+        --list --checklist --separator="\n" \
+        --column="Hide" --column="Device" --column="Type" \
+        "$@" --button="Apply:0" --button="Cancel:1" > "$TMPSEL"
+    rc=$?
+    [ $rc -ne 0 ] && { rm -f "$TMPSEL"; return 1; }
+    cp -f "$TMPSEL" "$NODRIVE"
+    rm -f "$TMPSEL"
+    apply_hide_now || { err "Could not update PuppyPin."; return 1; }
+    msg "Selection applied.\n\nHidden icons were removed from PuppyPin.\nA startup helper was also installed so EasyOS re-hides them after login/reboot."
+    return 0
+}
+
+select_devices_xdialog() {
+    TMPSEL="/tmp/driveiconsel.$$"
+    TAGS=""
+    while IFS='|' read -r dev typ; do
+        [ -n "$dev" ] || continue
+        if is_hidden "$dev"; then state=on; else state=off; fi
+        TAGS="$TAGS $dev \"$typ\" $state"
+    done <<EOF2
+$(list_devices)
+EOF2
+    eval Xdialog --title '"$APPNAME"' --checklist '"Select drives/partitions to HIDE"' 20 70 15 $TAGS 2> "$TMPSEL"
+    rc=$?
+    [ $rc -ne 0 ] && { rm -f "$TMPSEL"; return 1; }
+    tr ' ' '\n' < "$TMPSEL" | sed 's/"//g;/^$/d' > "$NODRIVE"
+    rm -f "$TMPSEL"
+    apply_hide_now || { err "Could not update PuppyPin."; return 1; }
+    msg "Selection applied.\n\nHidden icons were removed from PuppyPin.\nA startup helper was also installed so EasyOS re-hides them after login/reboot."
+    return 0
+}
+
+main_menu_yad() {
+    choice="$(yad --title="$APPNAME" --center --width=520 --height=430 \
+        --list --column="Action" --column="Description" \
+        "Select icons to hide/show" "Choose which drives/partitions should be hidden" \
+        "Edit ignore list manually" "Open nodriveicons.txt in a text editor" \
+        "Show hidden list" "Display current hidden devices" \
+        "Show all icons" "Clear hidden list and remove startup helper" \
+        "About" "How this EasyOS version works" \
+        --button='Run:0' --button='Quit:1' 2>/dev/null | cut -d'|' -f1)"
+    [ -z "$choice" ] && return 1
+    case "$choice" in
+        "Select icons to hide/show") select_devices_yad ;;
+        "Edit ignore list manually") manual_edit ;;
+        "Show hidden list") show_current_list ;;
+        "Show all icons") show_all_icons ;;
+        "About") about_box ;;
+    esac
+    return 0
+}
+
+main_menu_xdialog() {
+    TMP="/tmp/driveiconmenu.$$"
+    Xdialog --title "$APPNAME" --menu "Choose an action" 20 70 10 \
+        1 "Select icons to hide/show" \
+        2 "Edit ignore list manually" \
+        3 "Show hidden list" \
+        4 "Show all icons" \
+        5 "About" 2> "$TMP" || { rm -f "$TMP"; return 1; }
+    choice="$(cat "$TMP")"
+    rm -f "$TMP"
+    case "$choice" in
+        1) select_devices_xdialog ;;
+        2) manual_edit ;;
+        3) show_current_list ;;
+        4) show_all_icons ;;
+        5) about_box ;;
+    esac
+    return 0
+}
+
+main() {
+    need_root
+    ensure_dirs
+    while :; do
+        if command -v yad >/dev/null 2>&1; then
+            main_menu_yad || break
+        elif command -v Xdialog >/dev/null 2>&1; then
+            main_menu_xdialog || break
+        else
+            err "Neither yad nor Xdialog is available.\nEdit this file manually:\n$NODRIVE\nThen run: $HELPER"
+            exit 1
+        fi
+    done
+}
+
+main "$@"

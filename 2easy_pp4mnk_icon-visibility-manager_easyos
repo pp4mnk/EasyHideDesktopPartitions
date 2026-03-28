@@ -1,0 +1,369 @@
+#!/bin/sh
+# ==========================================================
+# Drive Icon Visibility Manager
+# Puppy + EasyOS compatible edition
+# pp4mnk style
+# ==========================================================
+
+APPNAME="Drive Icon Visibility Manager"
+
+# ----------------------------------------------------------
+# Detect ROX config path used by the current system
+# ----------------------------------------------------------
+find_roxcfg() {
+    for d in \
+        "$HOME/.config/rox.sourceforge.net/ROX-Filer" \
+        "/root/.config/rox.sourceforge.net/ROX-Filer" \
+        "$HOME/Choices/ROX-Filer" \
+        "/root/Choices/ROX-Filer"
+    do
+        [ -d "$d" ] && { echo "$d"; return 0; }
+    done
+    # modern default if not present yet
+    echo "$HOME/.config/rox.sourceforge.net/ROX-Filer"
+    return 0
+}
+
+ROXCFG="$(find_roxcfg)"
+NODRIVE="$ROXCFG/nodriveicons.txt"
+
+# ----------------------------------------------------------
+# Detect frontend path across Puppy / EasyOS variants
+# ----------------------------------------------------------
+find_frontend() {
+    for f in \
+        "/usr/local/pup_event/frontend_rox_funcs" \
+        "/usr/local/pupevent/frontend/rox/func" \
+        "/usr/local/pup_event/frontend_funcs" \
+        "/usr/local/pup_event/desktop_drive_icons" \
+        "/usr/local/pup_event/func" 
+    do
+        [ -f "$f" ] && { echo "$f"; return 0; }
+    done
+
+    found="$(find /usr/local 2>/dev/null | grep -E '/(pup_event|pupevent).*(rox|frontend|drive|icon|func)' | head -n 1)"
+    [ -n "$found" ] && [ -f "$found" ] && { echo "$found"; return 0; }
+
+    return 1
+}
+
+FRONTEND="$(find_frontend)"
+BACKUP="${FRONTEND}.bak.driveicons"
+PATCH_TAG="# pp4mnk icon-visibility patch"
+
+msg() {
+    if command -v yad >/dev/null 2>&1; then
+        yad --title="$APPNAME" --center --width=520 --text="$1" --button=OK
+    elif command -v Xdialog >/dev/null 2>&1; then
+        Xdialog --title "$APPNAME" --msgbox "$1" 14 72
+    else
+        printf '%b\n' "$1"
+    fi
+}
+
+err() {
+    if command -v yad >/dev/null 2>&1; then
+        yad --title="$APPNAME" --center --width=520 --image=dialog-error --text="$1" --button=OK
+    elif command -v Xdialog >/dev/null 2>&1; then
+        Xdialog --title "$APPNAME" --msgbox "$1" 14 72
+    else
+        printf 'ERROR: %b\n' "$1" >&2
+    fi
+}
+
+need_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        err "Run this script as root."
+        exit 1
+    fi
+}
+
+ensure_dirs() {
+    mkdir -p "$ROXCFG" || exit 1
+    [ -f "$NODRIVE" ] || : > "$NODRIVE"
+}
+
+list_devices() {
+    if command -v lsblk >/dev/null 2>&1; then
+        lsblk -rno NAME,TYPE 2>/dev/null | awk '$2=="disk" || $2=="part" {print $1 "|" $2}'
+        return
+    fi
+
+    for b in /sys/block/*; do
+        [ -e "$b" ] || continue
+        base="$(basename "$b")"
+        case "$base" in
+            loop*|ram*) continue ;;
+        esac
+        echo "$base|disk"
+        for p in "$b"/"$base"*; do
+            [ -e "$p" ] || continue
+            pb="$(basename "$p")"
+            [ "$pb" = "$base" ] && continue
+            echo "$pb|part"
+        done
+    done
+}
+
+is_hidden() {
+    grep -qxF "$1" "$NODRIVE" 2>/dev/null
+}
+
+patch_frontend() {
+    [ -n "$FRONTEND" ] || {
+        err "Could not detect the ROX frontend file on this EasyOS/Puppy build.\n\nThe ignore list will still work, but the desktop hook could not be patched automatically."
+        return 1
+    }
+
+    [ -f "$FRONTEND" ] || {
+        err "Not found: $FRONTEND"
+        return 1
+    }
+
+    grep -qF "$PATCH_TAG" "$FRONTEND" 2>/dev/null && return 0
+
+    cp -a "$FRONTEND" "$BACKUP" || {
+        err "Could not create backup:\n$BACKUP"
+        return 1
+    }
+
+    awk -v nd="$NODRIVE" -v tag="$PATCH_TAG" '
+    BEGIN {infunc=0; done=0}
+    {
+        print
+
+        if ($0 ~ /^[[:space:]]*rox_add_pinboard_func[[:space:]]*\([[:space:]]*\)[[:space:]]*\{[[:space:]]*$/) {
+            infunc=1
+            next
+        }
+
+        if (infunc && !done) {
+            print "  " tag
+            print "  _pp4mnk_devname=\"${ONEDRVNAME:-${ONEPARTNAME:-${DRVNAME:-${1:-}}}}\""
+            print "  [ -n \"$_pp4mnk_devname\" ] && grep -qxF \"$_pp4mnk_devname\" \"" nd "\" 2>/dev/null && return"
+            done=1
+            infunc=0
+        }
+    }
+    END {
+        if (!done) exit 7
+    }' "$FRONTEND" > "${FRONTEND}.tmp"
+
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        rm -f "${FRONTEND}.tmp"
+        err "Automatic patch failed for:\n$FRONTEND\n\nThis EasyOS build uses a different frontend structure."
+        return 1
+    fi
+
+    mv -f "${FRONTEND}.tmp" "$FRONTEND" || {
+        rm -f "${FRONTEND}.tmp"
+        err "Could not replace:\n$FRONTEND"
+        return 1
+    }
+
+    chmod 755 "$FRONTEND" 2>/dev/null
+    return 0
+}
+
+restore_frontend() {
+    if [ -f "$BACKUP" ]; then
+        cp -a "$BACKUP" "$FRONTEND" || return 1
+        chmod 755 "$FRONTEND" 2>/dev/null
+        return 0
+    fi
+    return 1
+}
+
+select_devices_yad() {
+    TMPSEL="/tmp/driveiconsel.$$"
+    : > "$TMPSEL"
+
+    set --
+    while IFS='|' read -r dev typ; do
+        [ -n "$dev" ] || continue
+        if is_hidden "$dev"; then
+            state="TRUE"
+        else
+            state="FALSE"
+        fi
+        label="$dev"
+        [ "$typ" = "disk" ] && label="$dev [disk]"
+        [ "$typ" = "part" ] && label="$dev [partition]"
+        set -- "$@" "$state" "$dev" "$label"
+    done <<EOF2
+$(list_devices)
+EOF2
+
+    yad --title="$APPNAME" \
+        --width=720 --height=520 --center \
+        --list --checklist \
+        --separator="\n" \
+        --column="Hide" --column="Device" --column="Type" \
+        "$@" \
+        --button="Apply:0" --button="Cancel:1" > "$TMPSEL"
+
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        rm -f "$TMPSEL"
+        return 1
+    fi
+
+    cp -f "$TMPSEL" "$NODRIVE"
+    rm -f "$TMPSEL"
+    return 0
+}
+
+select_devices_xdialog() {
+    TMPSEL="/tmp/driveiconsel.$$"
+    TAGS=""
+
+    while IFS='|' read -r dev typ; do
+        [ -n "$dev" ] || continue
+        if is_hidden "$dev"; then
+            state=on
+        else
+            state=off
+        fi
+        TAGS="$TAGS $dev \"$typ\" $state"
+    done <<EOF2
+$(list_devices)
+EOF2
+
+    eval Xdialog --title "\"$APPNAME\"" \
+        --checklist "\"Select drives/partitions to HIDE\"" 20 72 16 \
+        $TAGS 2> "$TMPSEL"
+
+    rc=$?
+    [ $rc -ne 0 ] && { rm -f "$TMPSEL"; return 1; }
+
+    tr ' ' '\n' < "$TMPSEL" | sed 's/"//g' | sed '/^$/d' > "$NODRIVE"
+    rm -f "$TMPSEL"
+    return 0
+}
+
+manual_edit() {
+    [ -f "$NODRIVE" ] || : > "$NODRIVE"
+
+    if command -v geany >/dev/null 2>&1; then
+        geany "$NODRIVE"
+    elif command -v defaulttexteditor >/dev/null 2>&1; then
+        defaulttexteditor "$NODRIVE"
+    elif command -v mp >/dev/null 2>&1; then
+        mp "$NODRIVE"
+    else
+        err "No text editor found."
+        return 1
+    fi
+}
+
+show_current_list() {
+    if [ ! -s "$NODRIVE" ]; then
+        msg "No hidden drive icons.\n\nAll drives/partitions should show after Refresh / Realign."
+        return
+    fi
+
+    CONTENT="$(cat "$NODRIVE" 2>/dev/null)"
+    msg "Currently hidden drives/partitions:\n\n$CONTENT"
+}
+
+show_all_icons() {
+    : > "$NODRIVE"
+    msg "Ignore list cleared.\n\nNow refresh the desktop drive icons."
+}
+
+open_eventmanager_help() {
+    if [ -x /usr/sbin/eventmanager ]; then
+        /usr/sbin/eventmanager &
+        msg "Event Manager opened.\n\nGo to the ROX Icons tab and use Refresh / Realign existing icons."
+    else
+        msg "List updated.\n\nNow refresh the desktop drive icons manually or restart ROX/JWM if needed."
+    fi
+}
+
+uninstall_feature() {
+    : > "$NODRIVE"
+    if restore_frontend; then
+        msg "Original frontend restored.\nIgnore list emptied.\n\nRefresh the desktop drive icons."
+    else
+        msg "No backup found.\nIgnore list emptied only.\n\nRefresh the desktop drive icons."
+    fi
+}
+
+about_box() {
+    msg "Drive Icon Visibility Manager\n\nThis edition is adapted for Puppy Linux and EasyOS.\n\nDetected ROX config:\n$ROXCFG\n\nDetected frontend:\n${FRONTEND:-not found}\n\nHidden device names are stored in:\n$NODRIVE\n\nExamples:\nsda\nsda1\nsdb2\nnvme0n1p1"
+}
+
+main_menu_yad() {
+    choice="$(yad --title="$APPNAME" --center --width=500 --height=430 \
+        --list --column="Action" --column="Description" \
+        "Select icons to hide/show" "Choose which drives/partitions should be hidden" \
+        "Edit ignore list manually" "Open nodriveicons.txt in a text editor" \
+        "Show hidden list" "Display current hidden drives/partitions" \
+        "Show all icons" "Clear ignore list so every icon can appear again" \
+        "Open Event Manager" "Refresh / Realign desktop drive icons" \
+        "Restore original patch" "Undo the frontend patch and clear list" \
+        "About" "Show compatibility and detected paths" \
+        --button="Run:0" --button="Quit:1" 2>/dev/null | cut -d'|' -f1)"
+
+    [ -z "$choice" ] && return 1
+
+    case "$choice" in
+        "Select icons to hide/show") select_devices_yad && open_eventmanager_help ;;
+        "Edit ignore list manually") manual_edit ;;
+        "Show hidden list") show_current_list ;;
+        "Show all icons") show_all_icons ;;
+        "Open Event Manager") open_eventmanager_help ;;
+        "Restore original patch") uninstall_feature ;;
+        "About") about_box ;;
+    esac
+    return 0
+}
+
+main_menu_xdialog() {
+    TMP="/tmp/driveiconmenu.$$"
+    Xdialog --title "$APPNAME" --menu "Choose an action" 20 72 10 \
+        1 "Select icons to hide/show" \
+        2 "Edit ignore list manually" \
+        3 "Show hidden list" \
+        4 "Show all icons" \
+        5 "Open Event Manager" \
+        6 "Restore original patch" \
+        7 "About" 2> "$TMP" || { rm -f "$TMP"; return 1; }
+
+    choice="$(cat "$TMP")"
+    rm -f "$TMP"
+
+    case "$choice" in
+        1) select_devices_xdialog && open_eventmanager_help ;;
+        2) manual_edit ;;
+        3) show_current_list ;;
+        4) show_all_icons ;;
+        5) open_eventmanager_help ;;
+        6) uninstall_feature ;;
+        7) about_box ;;
+    esac
+    return 0
+}
+
+main() {
+    need_root
+    ensure_dirs
+
+    if ! patch_frontend; then
+        msg "The ignore list part is ready, but the automatic EasyOS/Puppy hook could not be patched.\n\nDetected frontend:\n${FRONTEND:-not found}\n\nYou can still use the list manually."
+    fi
+
+    while :; do
+        if command -v yad >/dev/null 2>&1; then
+            main_menu_yad || break
+        elif command -v Xdialog >/dev/null 2>&1; then
+            main_menu_xdialog || break
+        else
+            err "Neither yad nor Xdialog is available.\n\nYou can still edit:\n$NODRIVE"
+            exit 1
+        fi
+    done
+}
+
+main "$@"
